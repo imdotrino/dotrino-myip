@@ -7,6 +7,7 @@ import iconUrl from '/icon.svg'
 import '@dotrino/topbar'
 import { getIdentity } from '@/services/identity.js'
 import { getReputation } from '@/services/reputation.js'
+import { lookup, entryPointOf } from '@/services/ip.js'
 
 // ---------- identidad (para el botón de perfil del topbar, §6.1) ----------
 /** @type {import('vue').Ref<import('@dotrino/topbar').DotrinoTopbar | null>} */
@@ -35,9 +36,10 @@ function onLang (e) {
 
 // ---------- estado ----------
 /** @typedef {{ downlink?: number, effectiveType?: string, saveData?: boolean }} NetInfo  navigator.connection */
-/** @type {import('vue').Ref<Record<string, string> | null>} */
-const trace = ref(null)      // objeto parseado de /cdn-cgi/trace
-/** @type {import('vue').Ref<'loading' | 'ok' | 'error' | 'dev'>} */
+/** @type {import('vue').Ref<Awaited<ReturnType<typeof lookup>> | null>} */
+const found = ref(null)      // las IP y lo que diga el sitio (services/ip.js)
+const entryPoint = ref('')   // centro de datos que atiende, p. ej. BOG
+/** @type {import('vue').Ref<'loading' | 'ok' | 'error'>} */
 const status = ref('loading')
 /** @type {import('vue').Ref<NetInfo | null>} */
 const conn = ref(null)       // navigator.connection
@@ -46,96 +48,42 @@ const latency = ref(null)    // ms (mínimo medido)
 /** @type {import('vue').Ref<string[] | 'masked' | 'none' | null>} */
 const localIps = ref(null)   // array | 'masked' | 'none' | null(no probado)
 const detectingLocal = ref(false)
-const ip4remote = ref('')    // IPv4 leída del endpoint solo-IPv4 (ipv4.dotrino.com)
-const ip6remote = ref('')    // IPv6 leída del endpoint solo-IPv6 (ipv6.dotrino.com)
 const copiedKey = ref('')
 
-// ¿Estamos en producción same-origin (subdominio .dotrino.com tras Cloudflare)?
-const isProdHost = computed(() => /(^|\.)dotrino\.com$/i.test(location.hostname))
-
-// La IP del trace es la que usó tu navegador (IPv6 en dual-stack por Happy Eyeballs).
-const traceIp = computed(() => (trace.value && trace.value.ip) || '')
-// IPv6 = la del trace si es v6. IPv4 = la del endpoint solo-IPv4, o la del trace si fue v4.
-const v4 = computed(() => ip4remote.value || (traceIp.value && !traceIp.value.includes(':') ? traceIp.value : ''))
-const v6 = computed(() => ip6remote.value || (traceIp.value.includes(':') ? traceIp.value : ''))
 const ips = computed(() => {
   const out = []
-  if (v4.value) out.push({ key: 'v4', fam: t('ipv4'), value: v4.value })
-  if (v6.value) out.push({ key: 'v6', fam: t('ipv6'), value: v6.value })
+  if (found.value?.v4) out.push({ key: 'v4', fam: t('ipv4'), value: found.value.v4 })
+  if (found.value?.v6) out.push({ key: 'v6', fam: t('ipv6'), value: found.value.v6 })
   return out
 })
 
 const countryName = computed(() => {
-  const code = trace.value && trace.value.loc
+  const code = found.value?.edge.country
   if (!code) return ''
   try { return new Intl.DisplayNames([lang.value], { type: 'region' }).of(code) || code }
   catch { return code }
 })
 const flag = computed(() => {
-  const code = trace.value && trace.value.loc
-  if (!code || code.length !== 2) return ''
+  const code = found.value?.edge.country
+  if (!code) return ''
   return String.fromCodePoint(...[...code.toUpperCase()].map((c) => 0x1f1a5 + c.charCodeAt(0)))
 })
 const encryption = computed(() => {
-  if (!trace.value) return ''
-  const parts = []
-  if (trace.value.tls) parts.push(trace.value.tls)
-  if (trace.value.http) parts.push(trace.value.http.toUpperCase())
-  return parts.join(' · ')
+  const { tls, http } = found.value?.edge || {}
+  return [tls, http && `HTTP/${http}`].filter(Boolean).join(' · ')
 })
-const warpOn = computed(() => trace.value && trace.value.warp && trace.value.warp !== 'off')
 
 const speed = computed(() => {
   if (!conn.value || !conn.value.downlink) return ''
   return `${conn.value.downlink} Mbps`
 })
 
-// ---------- IP + red (Cloudflare trace, mismo origen: cero terceros) ----------
-async function loadTrace () {
+// ---------- IP pública (endpoints de Dotrino: cero terceros) ----------
+async function loadIp () {
   status.value = 'loading'
-  trace.value = null
-  try {
-    const res = await fetch('/cdn-cgi/trace', { cache: 'no-store' })
-    if (!res.ok) throw new Error('http ' + res.status)
-    const text = await res.text()
-    /** @type {Record<string, string>} */
-    const obj = {}
-    text.trim().split('\n').forEach((line) => {
-      const i = line.indexOf('=')
-      if (i > 0) obj[line.slice(0, i)] = line.slice(i + 1)
-    })
-    if (!obj.ip) throw new Error('no ip')
-    trace.value = obj
-    status.value = 'ok'
-  } catch {
-    status.value = isProdHost.value ? 'error' : 'dev'
-  }
+  found.value = await lookup()
+  status.value = ips.value.length ? 'ok' : 'error'
 }
-
-// ---------- IPv4 / IPv6 explícitas (endpoints por familia de Dotrino) ----------
-// El navegador elige la familia (prefiere IPv6), así que el trace suele dar solo
-// una. Para tener AMBAS se pregunta a un host solo-IPv4 (ipv4.dotrino.com, solo
-// registro A → fuerza IPv4) y a uno solo-IPv6 (ipv6.dotrino.com, solo AAAA). Cada
-// endpoint devuelve la IP en texto plano con CORS. Si el cliente no tiene esa
-// familia (o el endpoint no responde), la petición falla y esa línea no se muestra.
-const IP4_URL = 'https://ipv4.dotrino.com/'
-const IP6_URL = 'https://ipv6.dotrino.com/'
-/**
- * @param {string} url
- * @param {boolean} isV6
- * @returns {Promise<string>}
- */
-async function fetchIp (url, isV6) {
-  try {
-    const res = await fetch(url, { cache: 'no-store' })
-    if (!res.ok) return ''
-    const txt = (await res.text()).trim()
-    const ok = isV6 ? (txt.includes(':') && /^[0-9a-fA-F:]+$/.test(txt)) : /^(\d{1,3}\.){3}\d{1,3}$/.test(txt)
-    return ok ? txt : ''
-  } catch { return '' }
-}
-async function loadIp4 () { ip4remote.value = await fetchIp(IP4_URL, false) }
-async function loadIp6 () { ip6remote.value = await fetchIp(IP6_URL, true) }
 
 // ---------- latencia (RTT mínimo contra un asset de mismo origen) ----------
 async function measureLatency () {
@@ -143,8 +91,10 @@ async function measureLatency () {
   const times = []
   for (let i = 0; i < 4; i++) {
     const start = performance.now()
-    try { await fetch(`/icon.svg?ts=${i}-${start}`, { cache: 'no-store' }) }
-    catch { return }
+    try {
+      const res = await fetch(`/icon.svg?ts=${i}-${start}`, { cache: 'no-store' })
+      entryPoint.value = entryPointOf(res.headers.get('x-amz-cf-pop'))
+    } catch { return }
     times.push(performance.now() - start)
   }
   if (times.length) latency.value = Math.round(Math.min(...times))
@@ -188,13 +138,10 @@ async function copyVal (item) {
     setTimeout(() => { if (copiedKey.value === item.key) copiedKey.value = '' }, 1400)
   } catch { /* sin permiso de portapapeles */ }
 }
-function refresh () { loadTrace(); loadIp4(); loadIp6(); measureLatency() }
+function refresh () { loadIp(); measureLatency() }
 
 onMounted(async () => {
-  loadTrace()
-  loadIp4()
-  loadIp6()
-  measureLatency()
+  refresh()
   const nav = /** @type {Navigator & { connection?: NetInfo, mozConnection?: NetInfo, webkitConnection?: NetInfo }} */ (navigator)
   const c = nav.connection || nav.mozConnection || nav.webkitConnection
   if (c) conn.value = c
@@ -260,28 +207,24 @@ onMounted(async () => {
       </div>
 
       <div v-else class="ip-big muted err" data-testid="ip">
-        {{ status === 'dev' ? t('ipErrorDev') : t('ipError') }}
+        {{ t('ipError') }}
       </div>
     </section>
 
     <!-- DETALLES de la conexión -->
-    <section v-if="status === 'ok'" class="grid" data-testid="details">
+    <section v-if="countryName || entryPoint || encryption" class="grid" data-testid="details">
       <div v-if="countryName" class="card">
         <span class="card-k">{{ t('country') }}</span>
         <span class="card-v">{{ flag }} {{ countryName }}</span>
       </div>
-      <div v-if="trace?.colo" class="card">
+      <div v-if="entryPoint" class="card">
         <span class="card-k">{{ t('entryPoint') }}</span>
-        <span class="card-v">{{ trace.colo }}</span>
+        <span class="card-v">{{ entryPoint }}</span>
         <span class="card-hint">{{ t('entryHint') }}</span>
       </div>
       <div v-if="encryption" class="card">
         <span class="card-k">{{ t('encryption') }}</span>
         <span class="card-v">{{ encryption }}</span>
-      </div>
-      <div class="card">
-        <span class="card-k">{{ t('vpn') }}</span>
-        <span class="card-v">{{ warpOn ? t('yes') : t('no') }}</span>
       </div>
     </section>
 

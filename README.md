@@ -1,7 +1,7 @@
 # Mi IP — Dotrino
 
-Muestra tu **IP pública** al instante, junto con los datos de tu conexión: país,
-punto de entrada a la red, cifrado, si usas VPN, tipo de conexión y latencia.
+Muestra tu **IP pública** (IPv4 e IPv6) al instante, junto con los datos de tu
+conexión: punto de entrada a la red, tipo de conexión y latencia.
 También detecta la IP de tu equipo en la **red local**.
 
 Todo se calcula contra la propia infraestructura de Dotrino: ni un servicio de
@@ -21,12 +21,21 @@ npm install
 npm run dev        # http://localhost:3140
 npm run build      # → dist/
 npm run type-check
+npm test
 ```
+
+## De dónde sale la IP
+
+`src/services/ip.js`: `https://ipv4.dotrino.com/` (solo registro A) y
+`https://ipv6.dotrino.com/` (solo AAAA), en el nginx de proxy1, devuelven tu IP en
+texto plano. El punto de entrada sale de la cabecera `x-amz-cf-pop` de CloudFront.
+`/_ip`, de la función de CloudFront (`dotrino-forge/infra/router.js`), es opcional:
+añade país y cifrado si la distribución le pasa esas cabeceras.
 
 ## Deploy
 
-GitHub Actions construye `dist/` y lo publica en Pages bajo
-**`https://myip.dotrino.com/`** (`.github/workflows/deploy.yml`).
+La forja (`dotrino-forge`) construye `dist/` y lo publica en
+**`https://myip.dotrino.com/`** con cada push a `main`.
 
 ## Privacidad
 
